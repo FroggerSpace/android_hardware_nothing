@@ -9,8 +9,10 @@
 #include <inttypes.h>
 #include <log/log.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <thread>
 
 #include <android-base/properties.h>
@@ -20,7 +22,15 @@
 
 #define RICHTAP_JND_EFFECT_CLICK 12296
 #define RICHTAP_JND_EFFECT_TICK 12297
-#define RICHTAP_JND_STRENGTH 100
+#define RICHTAP_STRENGTH_MAX 100
+
+// RichTap prebaked strength for each EffectStrength. libaacvibrator picks the
+// waveform tier from this value (<70, 70..89, >=90), so the user's low, medium
+// and high intensity settings each land on their own tier.
+// Values from LineageOS android_hardware_oplus aidl/vibrator/richtap.
+#define RICHTAP_LIGHT_STRENGTH 69
+#define RICHTAP_MEDIUM_STRENGTH 89
+#define RICHTAP_STRONG_STRENGTH 99
 
 #define DOUBLE_CLICK_GAP_MS 70
 #define DOUBLE_CLICK_DURATION_MS 88
@@ -35,10 +45,20 @@
 
 #define COMPOSE_DELAY_MAX_MS 1000
 #define COMPOSE_SIZE_MAX 16
-#define COMPOSE_SCALE_GAMMA 1.2f
+// Perceptual gain curve and minimum gain floor to overcome LRA stiction.
+#define GAIN_MIN 0x38
+#define GAIN_MAX 0xff
+#define GAIN_GAMMA 1.15f
 
 #define PRIMITIVE_CLICK_MS 18
 #define PRIMITIVE_TICK_MS 12
+
+// Continuous on() windows shorter than this are played as a plain transient.
+#define ON_TRANSIENT_MAX_MS 40
+// Ring-length windows (>= 700ms) get a rhythmic tap-pulse-hold pattern.
+#define ON_RHYTHMIC_MIN_MS 700
+// The framework sets the amplitude right after on(); wait this long for it.
+#define ON_AMPLITUDE_WAIT_MS 5
 
 namespace aidl {
 namespace android {
@@ -46,6 +66,15 @@ namespace hardware {
 namespace vibrator {
 
 static std::atomic<uint32_t> gComposeGen{0};
+static std::atomic<uint32_t> gPerformGen{0};
+
+// on() only arms a pending window; the following setAmplitude() plays it at
+// the amplitude the framework scaled for the user's intensity setting.
+static std::mutex gOnLock;
+static uint32_t gOnGen = 0;
+static int32_t gOnPendingMs = 0;
+static float gAmplitude = 1.0f;
+static bool gSfdcReady = false;
 
 static void sfdcF0Callback(float f0) {
     ALOGD("sfdc f0 update: %.1f", f0);
@@ -68,15 +97,56 @@ static bool primitiveToEffect(CompositePrimitive p, uint32_t* id, int32_t* durat
     }
 }
 
-static uint8_t scaleToAmplitude(float scale) {
-    uint8_t amplitude = (uint8_t)std::lround(powf(scale, COMPOSE_SCALE_GAMMA) * 0xff);
-    if (scale > 0.0f && amplitude < 2) {
-        amplitude = 2;
+// The framework maps the user's intensity setting (low/medium/high) for
+// prebaked effects to EffectStrength LIGHT/MEDIUM/STRONG.
+static bool effectStrengthToRichtap(EffectStrength es, int32_t* strength) {
+    switch (es) {
+        case EffectStrength::LIGHT:
+            *strength = RICHTAP_LIGHT_STRENGTH;
+            return true;
+        case EffectStrength::MEDIUM:
+            *strength = RICHTAP_MEDIUM_STRENGTH;
+            return true;
+        case EffectStrength::STRONG:
+            *strength = RICHTAP_STRONG_STRENGTH;
+            return true;
+        default:
+            return false;
     }
-    return amplitude;
+}
+
+// Map a 0..1 level onto [GAIN_MIN..GAIN_MAX] with a mild perceptual curve so
+// low settings stay crisp above LRA stiction while keeping step separation clear.
+static uint8_t levelToGain(float level) {
+    level = std::clamp(level, 0.0f, 1.0f);
+    if (level <= 0.0f) {
+        return 0;
+    }
+    float scaled = GAIN_MIN + (GAIN_MAX - GAIN_MIN) * powf(level, GAIN_GAMMA);
+    return static_cast<uint8_t>(std::clamp<long>(std::lround(scaled), 1, GAIN_MAX));
+}
+
+static int32_t setGain(uint8_t gain) {
+    aac_vibra_dynamic_scale(gain);
+    return aac_vibra_setAmplitude(gain);
+}
+
+// Play a prebaked transient at the given RichTap strength tier and hardware
+// gain level (0..1, through the perceptual gain curve).
+static int32_t playTransient(uint32_t id, int32_t strength, float gainLevel) {
+    setGain(levelToGain(gainLevel));
+    return aac_vibra_looper_prebaked_effect(id, strength);
+}
+
+static bool isValidF0(float f0) {
+    return f0 >= SFDC_F0_MIN && f0 <= SFDC_F0_MAX;
 }
 
 static void updateF0() {
+    if (!gSfdcReady) {
+        return;
+    }
+
     static const int32_t he[5] = {HE_V1_VERSION, HE_V1_TYPE_TRANSIENT, 0, HE_V1_INTENSITY,
                                   HE_V1_FREQUENCY};
     float f0;
@@ -87,9 +157,90 @@ static void updateF0() {
         f0 = sfdc_get_continuous_f0();
     }
 
-    if (f0 >= SFDC_F0_MIN && f0 <= SFDC_F0_MAX) {
+    if (isValidF0(f0)) {
         aac_vibra_setting_f0(0, f0);
     }
+}
+
+// Continuous (steady-state) resonant frequency, falling back to the factory
+// calibration when SFDC has no live estimate yet.
+static bool getContinuousF0(float* f0) {
+    if (!gSfdcReady) {
+        return false;
+    }
+
+    *f0 = sfdc_get_continuous_f0();
+    if (!isValidF0(*f0)) {
+        *f0 = sfdc_get_manufactory_f0();
+    }
+
+    return isValidF0(*f0);
+}
+
+// Continuous line mode has no transient calibration of its own; driving it at
+// the transient-tuned frequency puts the LRA off resonance and makes its
+// output weak. Re-seed the plain continuous f0 before every continuous play.
+static void updateContinuousF0() {
+    float f0;
+    if (getContinuousF0(&f0)) {
+        aac_vibra_setting_f0(0, f0);
+    }
+}
+
+static void playContinuousWindow(int32_t durationMs, float amplitude) {
+    updateContinuousF0();
+    setGain(levelToGain(amplitude));
+    int32_t ret = aac_vibra_looper_on(durationMs);
+    if (ret < 0) {
+        ALOGE("AAC on hold failed: %d\n", ret);
+    }
+}
+
+static bool readAmplitudeIfActive(uint32_t gen, float* amplitude = nullptr) {
+    std::lock_guard<std::mutex> lock(gOnLock);
+    if (gOnGen != gen) return false;
+    if (amplitude != nullptr) *amplitude = gAmplitude;
+    return true;
+}
+
+static bool sleepOrCanceled(int32_t ms, uint32_t gen) {
+    // Poll in 10ms slices so off() or a new on() aborts promptly without waiting out the gap.
+    for (int32_t elapsed = 0; elapsed < ms; elapsed += 10) {
+        usleep(std::min(10, ms - elapsed) * 1000);
+        if (!readAmplitudeIfActive(gen)) return false;
+    }
+    return true;
+}
+
+// Short windows play as a crisp transient click; medium windows hold cleanly;
+// ring-length windows (>= 700ms) play a rhythmic tap-pulse-hold on a worker
+// thread with clean gaps so RichTap never drops queued looper_on calls.
+static void playOnWindow(int32_t timeoutMs, float amplitude, uint32_t gen) {
+    if (timeoutMs <= ON_TRANSIENT_MAX_MS) {
+        playTransient(RICHTAP_JND_EFFECT_CLICK, RICHTAP_STRENGTH_MAX, amplitude);
+        return;
+    }
+
+    if (timeoutMs < ON_RHYTHMIC_MIN_MS) {
+        playContinuousWindow(static_cast<int32_t>(timeoutMs * 1.10f), amplitude);
+        return;
+    }
+
+    std::thread([timeoutMs, gen] {
+        // 80ms tap + 70ms gap + 200ms pulse + 70ms gap = 420ms, then hold the rest.
+        static constexpr int32_t kSteps[][2] = {{80, 150}, {200, 270}};
+        int32_t usedMs = 0;
+        float amp;
+        for (const auto& step : kSteps) {
+            if (!readAmplitudeIfActive(gen, &amp)) return;
+            playContinuousWindow(step[0], amp);
+            if (!sleepOrCanceled(step[1], gen)) return;
+            usedMs += step[1];
+        }
+
+        if (!readAmplitudeIfActive(gen, &amp)) return;
+        playContinuousWindow(static_cast<int32_t>((timeoutMs - usedMs) * 1.10f), amp);
+    }).detach();
 }
 
 Vibrator::Vibrator() {
@@ -113,8 +264,9 @@ Vibrator::Vibrator() {
     if (sfdc_initialize(sfdcF0Callback) < 0) {
         ALOGW("sfdc init failed, running without f0 tracking\n");
     } else {
+        gSfdcReady = true;
         float f0 = sfdc_get_manufactory_f0();
-        if (f0 >= SFDC_F0_MIN && f0 <= SFDC_F0_MAX) {
+        if (isValidF0(f0)) {
             aac_vibra_setting_f0(0, f0);
             ALOGI("seeded manufactory f0: %.1f\n", f0);
         }
@@ -124,15 +276,27 @@ Vibrator::Vibrator() {
 }
 
 ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
+    float f0;
+
     *_aidl_return = IVibrator::CAP_ON_CALLBACK | IVibrator::CAP_PERFORM_CALLBACK |
-                    IVibrator::CAP_AMPLITUDE_CONTROL | IVibrator::CAP_COMPOSE_EFFECTS |
-                    IVibrator::CAP_GET_RESONANT_FREQUENCY;
+                    IVibrator::CAP_AMPLITUDE_CONTROL | IVibrator::CAP_COMPOSE_EFFECTS;
+
+    // Only advertise what getResonantFrequency() can actually serve.
+    if (getContinuousF0(&f0)) {
+        *_aidl_return |= IVibrator::CAP_GET_RESONANT_FREQUENCY;
+    }
 
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::off() {
+    ++gPerformGen;
     ++gComposeGen;
+    {
+        std::lock_guard<std::mutex> lock(gOnLock);
+        ++gOnGen;
+        gOnPendingMs = 0;
+    }
     if (!aac_vibra_looper_stopPerformHe()) {
         ALOGE("AAC stop failed\n");
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -143,17 +307,33 @@ ndk::ScopedAStatus Vibrator::off() {
 
 ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
                                 const std::shared_ptr<IVibratorCallback>& callback) {
-    updateF0();
-
-    int32_t ret = aac_vibra_looper_on(timeoutMs);
-    if (ret < 0) {
-        ALOGE("AAC on failed: %d\n", ret);
-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
+    if (timeoutMs <= 0) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
     }
+
+    uint32_t gen;
+    {
+        std::lock_guard<std::mutex> lock(gOnLock);
+        gen = ++gOnGen;
+        gOnPendingMs = timeoutMs;
+    }
+
+    // Fallback for callers that never follow up with setAmplitude().
+    std::thread([=] {
+        usleep(ON_AMPLITUDE_WAIT_MS * 1000);
+        float amplitude;
+        {
+            std::lock_guard<std::mutex> lock(gOnLock);
+            if (gOnGen != gen || gOnPendingMs == 0) return;
+            gOnPendingMs = 0;
+            amplitude = gAmplitude;
+        }
+        playOnWindow(timeoutMs, amplitude, gen);
+    }).detach();
 
     if (callback != nullptr) {
         std::thread([=] {
-            usleep(ret * 1000);
+            usleep(timeoutMs * 1000);
             callback->onComplete();
         }).detach();
     }
@@ -161,31 +341,41 @@ ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es __unused,
+ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
                                      const std::shared_ptr<IVibratorCallback>& callback,
                                      int32_t* _aidl_return) {
     uint32_t id;
+    int32_t strength;
+
+    *_aidl_return = 0;
 
     switch (effect) {
-        case Effect::CLICK:
-        case Effect::DOUBLE_CLICK:
         case Effect::TICK:
-        case Effect::THUD:
-        case Effect::POP:
-        case Effect::HEAVY_CLICK:
-            id = RICHTAP_JND_EFFECT_CLICK;
-            break;
         case Effect::TEXTURE_TICK:
             id = RICHTAP_JND_EFFECT_TICK;
+            break;
+        case Effect::CLICK:
+        case Effect::DOUBLE_CLICK:
+        case Effect::POP:
+        case Effect::THUD:
+        case Effect::HEAVY_CLICK:
+            id = RICHTAP_JND_EFFECT_CLICK;
             break;
         default:
             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
     }
 
-    updateF0();
-    aac_vibra_setAmplitude(0xff);
+    if (!effectStrengthToRichtap(es, &strength)) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
 
-    int32_t ret = aac_vibra_looper_prebaked_effect(id, RICHTAP_JND_STRENGTH);
+    // The strength tier alone sets the intensity; keep the hardware gain at
+    // full so it does not attenuate the tier a second time.
+    const uint32_t gen = ++gPerformGen;
+
+    updateF0();
+
+    int32_t ret = playTransient(id, strength, 1.0f);
     if (ret < 0) {
         ALOGE("AAC perform failed: %d\n", ret);
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -194,7 +384,8 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es __unused,
     if (effect == Effect::DOUBLE_CLICK) {
         std::thread([=] {
             usleep(DOUBLE_CLICK_GAP_MS * 1000);
-            aac_vibra_looper_prebaked_effect(RICHTAP_JND_EFFECT_CLICK, RICHTAP_JND_STRENGTH);
+            if (gPerformGen.load() != gen) return;
+            playTransient(id, strength, 1.0f);
         }).detach();
         ret = DOUBLE_CLICK_DURATION_MS;
     }
@@ -219,11 +410,26 @@ ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_retu
 }
 
 ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
-    uint8_t tmp = (uint8_t)(amplitude * 0xff);
+    if (amplitude <= 0.0f || amplitude > 1.0f) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
+    }
 
-    aac_vibra_dynamic_scale(tmp);
+    int32_t pendingMs;
+    uint32_t gen;
+    {
+        std::lock_guard<std::mutex> lock(gOnLock);
+        gAmplitude = amplitude;
+        pendingMs = gOnPendingMs;
+        gen = gOnGen;
+        gOnPendingMs = 0;
+    }
 
-    int32_t ret = aac_vibra_setAmplitude(tmp);
+    if (pendingMs > 0) {
+        playOnWindow(pendingMs, amplitude, gen);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    int32_t ret = setGain(levelToGain(amplitude));
     if (ret) {
         ALOGE("AAC set amplitude failed: %d\n", ret);
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -303,8 +509,11 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
                 if (gComposeGen.load() != gen) return;
             }
             if (!primitiveToEffect(e.primitive, &id, &ms)) continue;
-            aac_vibra_setAmplitude(scaleToAmplitude(e.scale));
-            aac_vibra_looper_prebaked_effect(id, RICHTAP_JND_STRENGTH);
+            // The framework's intensity scaling is already folded into e.scale;
+            // apply it once, through the gain curve. A zero scale is silent.
+            if (e.scale > 0.0f) {
+                playTransient(id, RICHTAP_STRENGTH_MAX, e.scale);
+            }
             usleep(ms * 1000);
         }
         if (callback != nullptr && gComposeGen.load() == gen) {
@@ -330,15 +539,9 @@ ndk::ScopedAStatus Vibrator::alwaysOnDisable(int32_t id __unused) {
 }
 
 ndk::ScopedAStatus Vibrator::getResonantFrequency(float* resonantFreqHz) {
-    float f0 = sfdc_get_continuous_f0();
-    if (f0 < SFDC_F0_MIN || f0 > SFDC_F0_MAX) {
-        f0 = sfdc_get_manufactory_f0();
+    if (!getContinuousF0(resonantFreqHz)) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
     }
-    if (f0 < SFDC_F0_MIN || f0 > SFDC_F0_MAX) {
-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_STATE));
-    }
-
-    *resonantFreqHz = f0;
 
     return ndk::ScopedAStatus::ok();
 }
